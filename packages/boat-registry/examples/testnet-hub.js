@@ -21,7 +21,9 @@
 //     its home record at --depin-home, claims its rewards, and the snapshot
 //     shows it).
 // What a request has paid so far is kept in <--state>.requests until the site
-// has its answer, so a request the site hands out again is not paid twice.
+// has its answer, so a request the site hands out again is not paid twice. An
+// RPC error that passes is waited out (five more tries, over 93 s), without
+// sending a transaction twice (lib/requests.js).
 // The hub wallet pays the gas; the stake token mints for anyone. The key file
 // and the token never leave this machine and are never printed.
 
@@ -29,7 +31,7 @@ import fs from 'fs'
 import HyperDHT from 'hyperdht'
 import { Wallet, NonceManager, Contract, parseEther, formatEther, formatUnits } from 'ethers'
 import { connect, senderOf, SignedInbox } from 'boat-mqtt-node'
-import { attach, providerFor, TEST_TOKEN, ROLES, postJob, openJobAmong, jobsToClose, verifyJob, storeJob } from '../index.js'
+import { attach, providerFor, TEST_TOKEN, ROLES, openJobAmong, jobsToClose, verifyJob, storeJob, RequestSteps, withRetries } from '../index.js'
 
 const args = process.argv.slice(2)
 const opt = (name, fallback) => {
@@ -228,44 +230,13 @@ const hubCall = async (what, body) => {
 // request out again when the hub stopped half way or its answer was lost: then
 // what is already paid is not paid again, and what is already done is only
 // answered again. An entry goes once the site has the answer.
-const DOING = STATE + '.requests'
-let doing = {} // request id -> { kind, steps: { <name>: 'started' | { v } }, out: { ok, result } }
-try { doing = JSON.parse(fs.readFileSync(DOING, 'utf8')) } catch {}
-const keep = () => fs.writeFileSync(DOING + '.tmp', JSON.stringify(doing)) || fs.renameSync(DOING + '.tmp', DOING)
-
-// One step of a request, done once: what it gave (a transaction's hash, a
-// job's id) is kept before anything waits on it. A step that was under way
-// when the hub stopped may have paid, so it is not done again.
-async function once (entry, name, fn) {
-  const step = entry.steps[name]
-  if (step === 'started') throw new Error(`${name} was under way when the hub stopped, and is not sent twice: ask again`)
-  if (step) return step.v
-  entry.steps[name] = 'started'
-  keep()
-  try {
-    const v = await fn()
-    entry.steps[name] = { v }
-    return v
-  } catch (err) {
-    delete entry.steps[name] // it threw: taken as not done, and tried again
-    throw err
-  } finally {
-    keep()
-  }
-}
-
-// waits for a transaction by its hash: the one sent now, or in an earlier try
-async function mined (hash) {
-  const receipt = await provider.waitForTransaction(hash, 1, 120000)
-  if (!receipt || receipt.status !== 1) throw new Error(`transaction ${hash} failed`)
-}
+const steps = new RequestSteps({ file: STATE + '.requests', provider })
+const doing = steps.doing // request id -> { kind, steps, out: { ok, result } }
 
 async function faucet (address, entry) {
-  const gas = await once(entry, 'gas', async () => (await wallet.sendTransaction({ to: address, value: parseEther(DRIP_GAS) })).hash)
-  await mined(gas)
-  const mint = await once(entry, 'mint', async () => (await token.mint(address, DRIP_TOKEN)).hash)
-  await mined(mint)
-  return { gas: DRIP_GAS, token: DRIP_TOKEN.toString(), txs: [gas, mint] }
+  const gas = await steps.tx(entry, 'gas', () => wallet.sendTransaction({ to: address, value: parseEther(DRIP_GAS) }))
+  const mint = await steps.tx(entry, 'mint', () => token.mint(address, DRIP_TOKEN))
+  return { gas: DRIP_GAS, token: DRIP_TOKEN.toString(), txs: [gas.hash, mint.hash] }
 }
 
 async function sponsor (device, entry) {
@@ -280,14 +251,14 @@ async function sponsor (device, entry) {
   const ids = {}
   for (const [k] of kinds) {
     ids[k] = Object.values(state.jobs).filter((j) => j.device === device && j.role === k && !j.closed && !j.spent && !j.closesAt).map((j) => j.id)
-    open[k] = entry.steps[k] ? null : await openJobAmong(registry, ids[k], wallet.address, BATCH_UNITS)
+    open[k] = steps.posted(entry, k) ? null : await openJobAmong(registry, ids[k], wallet.address, BATCH_UNITS)
   }
   const missing = kinds.filter(([k]) => open[k] === null).length
-  if (missing) await once(entry, 'fund', async () => (await (await token.mint(wallet.address, budget * BigInt(missing) + 10000000n)).wait()).hash)
+  if (missing) await steps.tx(entry, 'fund', () => token.mint(wallet.address, budget * BigInt(missing) + 10000000n))
   const jobs = {}
   for (const [k, terms] of kinds) {
     // settled in Merkle batches: one transaction pays for BATCH_UNITS units
-    jobs[k] = open[k] ?? await once(entry, k, () => postJob(registry, wallet, { ...terms, device, pay, quorum: 2, budget, batchUnits: BATCH_UNITS }))
+    jobs[k] = open[k] ?? await steps.postJob(entry, k, registry, wallet, { ...terms, device, pay, quorum: 2, budget, batchUnits: BATCH_UNITS })
   }
   // the device's other open jobs of these kinds would pay for the same
   // readings: they close after the registry's notice. One that fails to close
@@ -295,7 +266,7 @@ async function sponsor (device, entry) {
   for (const [k] of kinds) {
     try {
       for (const id of await jobsToClose(registry, ids[k], wallet.address, jobs[k])) {
-        await once(entry, `close-${id}`, async () => (await (await registry.closeJob(id)).wait()).hash)
+        await steps.tx(entry, `close-${id}`, () => registry.closeJob(id))
         log(`job ${id}: closing, replaced by job ${jobs[k]}`)
       }
     } catch (err) {
@@ -310,7 +281,7 @@ async function sponsor (device, entry) {
 async function answer (id) {
   await hubCall('done', { id: Number(id), ...doing[id].out })
   delete doing[id]
-  keep()
+  steps.keep()
 }
 
 let working = false
@@ -325,14 +296,14 @@ async function serve () {
       const entry = (doing[r.id] ??= { kind: r.kind, steps: {} })
       if (!entry.out) {
         try {
-          const run = () => r.kind === 'faucet' ? faucet(r.target, entry) : r.kind === 'enroll' ? (depin ? once(entry, 'enroll', () => depin.enroll(r.target)) : Promise.reject(new Error('no DePIN network here'))) : sponsor(r.target, entry)
-          // once more after an error, with the nonce read from the chain again;
+          const run = () => r.kind === 'faucet' ? faucet(r.target, entry) : r.kind === 'enroll' ? (depin ? steps.once(entry, 'enroll', () => depin.enroll(r.target)) : Promise.reject(new Error('no DePIN network here'))) : sponsor(r.target, entry)
+          // again after an error, with the nonce read from the chain again;
           // the steps already done are not done again
-          const result = await run().catch(async (err) => {
-            log(`${r.kind} ${r.target.slice(0, 14)}…: ${err.error?.message || err.shortMessage || err.message}; trying again`)
-            wallet.reset()
-            await new Promise((resolve) => setTimeout(resolve, 3000))
-            return run()
+          const result = await withRetries(run, {
+            again: (err, ms) => {
+              log(`${r.kind} ${r.target.slice(0, 14)}…: ${err.error?.message || err.shortMessage || err.message}; trying again in ${ms / 1000} s`)
+              wallet.reset()
+            }
           })
           entry.out = { ok: true, result }
           log(`${r.kind} ${r.target.slice(0, 14)}… done`)
@@ -342,7 +313,7 @@ async function serve () {
           entry.out = { ok: false, result: { error: why } }
           log(`${r.kind} ${r.target.slice(0, 14)}… failed: ${why}`)
         }
-        keep()
+        steps.keep()
       }
       // an answer that does not get through is sent again next time
       await answer(r.id).catch((err) => log(`${r.kind} ${r.target.slice(0, 14)}…: ${err.message}`))

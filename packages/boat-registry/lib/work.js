@@ -58,14 +58,28 @@ export const depinJob = ({ network, config }) => ({ role: ROLES.COMPUTE, spec: S
 // that may settle in one epoch (what a few bad nodes could take at most)
 // batchUnits: settle in batches of this many units (postBatchJob, one
 // transaction per batch); 0 or absent: unit by unit
-export async function postJob (registry, payer, { role, device, spec, params, pay, quorum, budget, perEpoch = 1000, batchUnits = 0 }) {
+export async function postJob (registry, payer, job) {
+  await (await approveJob(registry, payer, job.budget)).wait()
+  return jobIdOf(registry, await (await sendJob(registry, payer, job)).wait())
+}
+
+// postJob's two transactions, sent and not waited for, and the id in the
+// second one's receipt
+export async function approveJob (registry, payer, budget) {
   const token = new Contract(await registry.token(), TEST_TOKEN.abi, payer)
-  await (await token.approve(await registry.getAddress(), budget)).wait()
+  return token.approve(await registry.getAddress(), budget)
+}
+
+export function sendJob (registry, payer, { role, device, spec, params, pay, quorum, budget, perEpoch = 1000, batchUnits = 0 }) {
   const terms = { role, quorum, perEpoch, deadline: 0, spec, pay, budget }
-  const r = batchUnits
-    ? await (await registry.connect(payer).postBatchJob(asBytes32(device), terms, batchUnits, toUtf8Bytes(JSON.stringify(params)))).wait()
-    : await (await registry.connect(payer).postJob(asBytes32(device), terms, toUtf8Bytes(JSON.stringify(params)))).wait()
-  for (const log of r.logs) {
+  const r = registry.connect(payer)
+  return batchUnits
+    ? r.postBatchJob(asBytes32(device), terms, batchUnits, toUtf8Bytes(JSON.stringify(params)))
+    : r.postJob(asBytes32(device), terms, toUtf8Bytes(JSON.stringify(params)))
+}
+
+export function jobIdOf (registry, receipt) {
+  for (const log of receipt.logs) {
     let e = null
     try { e = registry.interface.parseLog(log) } catch {}
     if (e && e.name === 'JobPosted') return Number(e.args.id)
