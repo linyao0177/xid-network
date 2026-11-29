@@ -2,7 +2,7 @@
 
 import { Interface } from 'ethers'
 import { REGISTRY } from '../index.js'
-import { assess, BATCH_SETTLED_TOPIC, countSettlements, missedBatches, SETTLE_SELECTORS } from '../lib/health.js'
+import { assess, BATCH_SETTLED_TOPIC, countSettlements, gasRunway, missedBatches, SETTLE_SELECTORS } from '../lib/health.js'
 
 let passed = 0
 let failed = 0
@@ -75,6 +75,26 @@ check('batches of two boots leave no gap between them', missedBatches([settledBa
 check('several batches skipped are each named', missedBatches([settledBatch(70, 1, 100), settledBatch(70, 4, 200)], 0, 1000).length === 2)
 check('a skipped batch is an alert', codes(assess(snap(), { now, missed: gap })).includes('missed-batch'))
 check('a chain that did not answer is no alert', assess(snap(), { now, missed: null }).ok)
+
+// gas runway: tw on 2026-11-28 spent 0.00924 USDC/h and had 45 h left
+const ops = [{ name: 'tw', operator: '0xAA' }, { name: 'eu', operator: '0xBB' }, { name: 'us', operator: '0xCC' }, { name: 'jp', operator: '0xDD' }]
+const before = { '0xaa': 0.5226, '0xbb': 0.4601, '0xcc': 0.2731, '0xdd': 0.5 }
+const after = { '0xaa': 0.4672, '0xbb': 0.4342, '0xcc': 0.2731, '0xdd': 0.8 }
+const rw = gasRunway(ops, before, after, 6)
+const tw = rw.find((r) => r.name === 'tw')
+check('runway is the gas above the stop line over the rate spent', Math.abs(tw.perHour - 0.00923) < 0.0001 && Math.abs(tw.hoursLeft - 45.2) < 0.5, JSON.stringify(tw))
+check('a node that spent nothing has no end', rw.find((r) => r.name === 'us').hoursLeft === Infinity)
+check('a node funded in the window has no rate to go by', rw.find((r) => r.name === 'jp').perHour === null && rw.find((r) => r.name === 'jp').hoursLeft === null)
+check('a node missing from a reading has no rate either', gasRunway([{ name: 'x', operator: '0xEE' }], before, after, 6)[0].hoursLeft === null)
+check('operators are matched in any case', gasRunway([{ name: 'tw', operator: '0xaA' }], before, after, 6)[0].hoursLeft !== null)
+check('45 hours of gas is no alert', assess(snap(), { now, runway: rw }).ok)
+const shortRw = gasRunway(ops, { ...before, '0xaa': 0.2 }, { ...after, '0xaa': 0.1 }, 6)
+const shortR = assess(snap(), { now, runway: shortRw })
+check('under 24 hours of gas is an alert, naming the node', codes(shortR).includes('gas-runway') && /tw 3 h/.test(shortR.alerts[0].text), shortR.alerts.map((a) => a.text).join('; '))
+check('the shortest runway is reported', shortR.metrics.shortestRunway.name === 'tw' && Math.round(shortR.metrics.shortestRunway.hoursLeft) === 3)
+const gone = assess(snap({ nodes: [node('a', 0.3), node('b', 0.01)] }), { now, runway: [{ name: 'b', gas: 0.01, perHour: 0.01, hoursLeft: 0 }] })
+check('a node already below the stop line is low-gas, not short of runway', codes(gone).includes('low-gas') && !codes(gone).includes('gas-runway'))
+check('a chain that did not give balances is no alert', assess(snap(), { now, runway: null }).ok && assess(snap(), { now }).metrics.shortestRunway === null)
 
 console.log(`\n${passed} passed, ${failed} failed`)
 process.exit(failed ? 1 : 0)

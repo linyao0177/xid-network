@@ -13,7 +13,8 @@ export const HEALTH_LIMITS = {
   minGas: 0.05, // USDC on a node: about 20 settlements
   maxQuietMs: 75 * 60000, // the DePIN epoch settles every hour
   maxEmptyShare: 0.05, // of an hour's settlement transactions
-  minEmpty: 5 // fewer than this in an hour is two nodes racing for a batch
+  minEmpty: 5, // fewer than this in an hour is two nodes racing for a batch
+  minRunwayHours: 24 // a node's gas, at the rate it spends, lasts at least this
 }
 
 // when a unit last settled, in ms: from the snapshot, or for a hub that does
@@ -59,10 +60,26 @@ export function missedBatches (settled, fromBlock, toBlock) {
   return missed
 }
 
+// How long each node's gas lasts, at the rate it spent it over the last
+// `hours`: before and after are { [operator, lower case]: USDC }. A node whose
+// balance rose (it was funded in the window) or that is not in both has no
+// rate to go by (perHour null). hoursLeft counts down to minGas, where the
+// node stops settling; a node that spent nothing has Infinity.
+export function gasRunway (nodes, before, after, hours, minGas = HEALTH_LIMITS.minGas) {
+  return nodes.map((n) => {
+    const key = (n.operator || '').toLowerCase()
+    const then = before[key]
+    const now = after[key]
+    if (then === undefined || now === undefined || !(hours > 0) || now > then) return { name: n.name, gas: now ?? null, perHour: null, hoursLeft: null }
+    const perHour = (then - now) / hours
+    return { name: n.name, gas: now, perHour, hoursLeft: perHour > 0 ? Math.max(0, now - minGas) / perHour : Infinity }
+  })
+}
+
 // sent: { hour, count }, the settlement transactions the nodes sent in that
-// hour; missed: from missedBatches (either null when it could not be read).
-// Returns { ok, alerts, metrics }
-export function assess (snap, { now = Date.now(), sent = null, missed = null, limits = {} } = {}) {
+// hour; missed: from missedBatches; runway: from gasRunway (each null when it
+// could not be read). Returns { ok, alerts, metrics }
+export function assess (snap, { now = Date.now(), sent = null, missed = null, runway = null, limits = {} } = {}) {
   const l = { ...HEALTH_LIMITS, ...limits }
   const alerts = []
   const alert = (code, text) => alerts.push({ code, text })
@@ -74,6 +91,9 @@ export function assess (snap, { now = Date.now(), sent = null, missed = null, li
   const nodes = (snap.nodes || []).filter((n) => n.public && n.active)
   const low = nodes.filter((n) => Number(n.gas) < l.minGas)
   if (low.length) alert('low-gas', `below ${l.minGas} USDC of gas: ${low.map((n) => `${n.name} ${Number(n.gas).toFixed(4)}`).join(', ')}`)
+  // (a node already below minGas is low-gas, not short of runway)
+  const short = (runway || []).filter((r) => r.hoursLeft !== null && r.hoursLeft < l.minRunwayHours && r.gas >= l.minGas)
+  if (short.length) alert('gas-runway', `gas lasts under ${l.minRunwayHours} h at the rate spent: ${short.map((r) => `${r.name} ${Math.round(r.hoursLeft)} h (${r.perHour.toFixed(4)} USDC/h)`).join(', ')}`)
   const offline = nodes.filter((n) => n.online === false)
   if (offline.length) alert('node-offline', `offline: ${offline.map((n) => n.name).join(', ')}`)
 
@@ -106,9 +126,18 @@ export function assess (snap, { now = Date.now(), sent = null, missed = null, li
       sent: sent ? sent.count : null,
       empty,
       emptyShare,
-      missedBatches: missed ? missed.length : null
+      missedBatches: missed ? missed.length : null,
+      shortestRunway: shortest(runway)
     }
   }
+}
+
+// the node whose gas runs out first, of those with a rate: { name, hoursLeft }
+function shortest (runway) {
+  const known = (runway || []).filter((r) => r.hoursLeft !== null)
+  if (!known.length) return null
+  const r = known.reduce((a, b) => (b.hoursLeft < a.hoursLeft ? b : a))
+  return { name: r.name, hoursLeft: r.hoursLeft }
 }
 
 // how many of these explorer transactions are settlements sent in [from, to)

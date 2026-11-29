@@ -2,14 +2,14 @@
 // Checks the public testnet from public data, and says what is wrong.
 //
 // usage: node examples/testnet-health.js [--api https://iot.xid.network]
-//        [--explorer https://testnet.arcscan.app] [--snapshot <file>]
+//        [--explorer https://explorer.testnet.arc.io] [--snapshot <file>]
 //
 // --snapshot reads a saved /api/network instead, and skips the explorer.
 // Exit code: 0 healthy, 1 unhealthy, 2 the check itself could not run. An
 // explorer that does not answer is reported, and is not an alert by itself.
 
 import fs from 'fs'
-import { BATCH_SETTLED_TOPIC, assess, countSettlements, missedBatches } from '../lib/health.js'
+import { BATCH_SETTLED_TOPIC, assess, countSettlements, gasRunway, missedBatches } from '../lib/health.js'
 
 const args = process.argv.slice(2)
 const opt = (name, fallback) => {
@@ -17,9 +17,10 @@ const opt = (name, fallback) => {
   return i >= 0 ? args[i + 1] : fallback
 }
 const API = opt('api', 'https://iot.xid.network')
-const EXPLORER = opt('explorer', 'https://testnet.arcscan.app')
+const EXPLORER = opt('explorer', 'https://explorer.testnet.arc.io')
 const MAX_PAGES = 10
 const LOG_CHUNK = 5000
+const RUNWAY_HOURS = 6 // the window a node's gas rate is measured over
 
 async function getJson (url) {
   const res = await fetch(url, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(30000) })
@@ -56,19 +57,40 @@ async function rpc (url, method, params, tries = 4) {
   return d.result
 }
 
+// the chain's RPC and registry, its head, and the block `seconds` before it
+let chainP = null
+function chain () {
+  chainP ??= (async () => {
+    const { rpc: urls, registry } = await getJson(`${API}/testnet.json`)
+    const url = Array.isArray(urls) ? urls[0] : urls
+    const blockAt = async (tag) => {
+      const b = await rpc(url, 'eth_getBlockByNumber', [tag, false])
+      return { n: Number(b.number), at: Number(b.timestamp) }
+    }
+    const head = await blockAt('latest')
+    const past = await blockAt('0x' + Math.max(0, head.n - 3600).toString(16))
+    const perSecond = (head.n - past.n) / Math.max(1, head.at - past.at)
+    const back = (seconds) => Math.max(0, head.n - Math.ceil(seconds * perSecond))
+    return { url, registry, head, back }
+  })()
+  return chainP
+}
+
+// each node's gas now and RUNWAY_HOURS ago, from the chain: how long it lasts
+async function chainRunway (nodes) {
+  const { url, head, back } = await chain()
+  const balances = async (block) => {
+    const out = {}
+    for (const n of nodes) out[n.operator.toLowerCase()] = Number(BigInt(await rpc(url, 'eth_getBalance', [n.operator, '0x' + block.toString(16)]))) / 1e18
+    return out
+  }
+  return gasRunway(nodes, await balances(back(RUNWAY_HOURS * 3600)), await balances(head.n), RUNWAY_HOURS)
+}
+
 // batches skipped, from the chain: the last six hours of settlements, counting
 // a gap whose next batch settled between three hours and half an hour ago
 async function chainGaps () {
-  const { rpc: urls, registry } = await getJson(`${API}/testnet.json`)
-  const url = Array.isArray(urls) ? urls[0] : urls
-  const blockAt = async (tag) => {
-    const b = await rpc(url, 'eth_getBlockByNumber', [tag, false])
-    return { n: Number(b.number), at: Number(b.timestamp) }
-  }
-  const head = await blockAt('latest')
-  const past = await blockAt('0x' + Math.max(0, head.n - 3600).toString(16))
-  const perSecond = (head.n - past.n) / Math.max(1, head.at - past.at)
-  const back = (seconds) => Math.max(0, head.n - Math.ceil(seconds * perSecond))
+  const { url, registry, head, back } = await chain()
   const settled = []
   for (let a = back(6 * 3600); a <= head.n; a += LOG_CHUNK) {
     const logs = await rpc(url, 'eth_getLogs', [{ address: registry, topics: [BATCH_SETTLED_TOPIC], fromBlock: '0x' + a.toString(16), toBlock: '0x' + Math.min(head.n, a + LOG_CHUNK - 1).toString(16) }])
@@ -83,11 +105,17 @@ try {
   const now = Date.now()
   let sent = null
   let missed = null
+  let runway = null
   if (!file) {
     try {
       missed = await chainGaps()
     } catch (err) {
       console.log(`batches: not checked (${err.message})`)
+    }
+    try {
+      runway = await chainRunway(snap.nodes.filter((n) => n.public && n.active))
+    } catch (err) {
+      console.log(`gas runway: not checked (${err.message})`)
     }
     const hour = Math.floor(now / 3600000) * 3600 - 3600
     try {
@@ -97,11 +125,12 @@ try {
       console.log(`explorer: not checked (${err.message})`)
     }
   }
-  const r = assess(snap, { now, sent, missed })
+  const r = assess(snap, { now, sent, missed, runway })
   console.log(`${r.ok ? 'healthy' : 'UNHEALTHY'} at ${new Date(now).toISOString()}`)
   console.log(`lowest node gas ${r.metrics.lowestGas ?? '?'} USDC, last settlement ${r.metrics.quietMin ?? '?'} min ago, snapshot ${r.metrics.snapshotAgeMin} min old`)
   if (sent) console.log(`last full hour: ${sent.count} settlement transactions, ${r.metrics.empty} settled nothing`)
   if (missed) console.log(`batches skipped in the window: ${missed.length}`)
+  if (runway) console.log(`gas runway (spent over ${RUNWAY_HOURS} h): ${runway.map((x) => `${x.name} ${x.hoursLeft === null ? '? (funded)' : x.hoursLeft === Infinity ? 'not spending' : Math.round(x.hoursLeft) + ' h at ' + x.perHour.toFixed(4) + '/h'}`).join(', ')}`)
   for (const a of r.alerts) console.log(`- ${a.code}: ${a.text}`)
   process.exit(r.ok ? 0 : 1)
 } catch (err) {
