@@ -1,5 +1,6 @@
 // Is the public testnet healthy? Decided from what anyone can read: the site's
-// snapshot (/api/network) and the settlement transactions the nodes sent. No
+// snapshot (/api/network), how its request calls answer, and the settlement
+// transactions the nodes sent. No
 // dependencies, so a scheduled check runs it without installing anything.
 
 // settleMany and settleBatchMany (test/health.js checks them against the ABI)
@@ -78,8 +79,9 @@ export function gasRunway (nodes, before, after, hours, minGas = HEALTH_LIMITS.m
 
 // sent: { hour, count }, the settlement transactions the nodes sent in that
 // hour; missed: from missedBatches; runway: from gasRunway (each null when it
-// could not be read). Returns { ok, alerts, metrics }
-export function assess (snap, { now = Date.now(), sent = null, missed = null, runway = null, limits = {} } = {}) {
+// could not be read); site: the answers to SITE_PROBES (null when not asked).
+// Returns { ok, alerts, metrics }
+export function assess (snap, { now = Date.now(), sent = null, missed = null, runway = null, site = null, limits = {} } = {}) {
   const l = { ...HEALTH_LIMITS, ...limits }
   const alerts = []
   const alert = (code, text) => alerts.push({ code, text })
@@ -114,6 +116,9 @@ export function assess (snap, { now = Date.now(), sent = null, missed = null, ru
     if (empty >= l.minEmpty && emptyShare > l.maxEmptyShare) alert('empty-settlements', `${empty} of ${sent.count} settlement transactions in the last full hour settled nothing`)
   }
 
+  const broken = site ? siteProblems(site) : []
+  if (broken.length) alert('site-requests', `the site's request calls are broken: ${broken.join(', ')}`)
+
   if (missed && missed.length) alert('missed-batch', `not settled while a later batch was: ${missed.map((m) => `job ${m.job} batch ${m.batch}`).join(', ')}`)
 
   return {
@@ -127,7 +132,8 @@ export function assess (snap, { now = Date.now(), sent = null, missed = null, ru
       empty,
       emptyShare,
       missedBatches: missed ? missed.length : null,
-      shortestRunway: shortest(runway)
+      shortestRunway: shortest(runway),
+      siteProbes: site ? `${site.filter((a) => a.status != null).length - broken.length}/${site.length}` : null
     }
   }
 }
@@ -153,4 +159,30 @@ export function countSettlements (items, from, to) {
     if (SETTLE_SELECTORS.includes(selector)) count++
   }
   return { count, done }
+}
+
+// Calls to the site's faucet, sponsor and enroll that change nothing, and what
+// each answers while those calls work. A request id nobody was given reads
+// D1's requests table as a real one does: a table the Worker does not match
+// (a migration left out) answers 500 here as the POSTs do. Each POST, sent
+// with nothing in it, is turned away before it reaches D1: it shows the call
+// is there and the Worker runs.
+export const SITE_PROBES = [
+  { name: 'request', method: 'GET', path: '/api/request/' + '0'.repeat(32), status: 404, error: 'no such request' },
+  { name: 'faucet', method: 'POST', path: '/api/faucet', status: 400 },
+  { name: 'sponsor', method: 'POST', path: '/api/sponsor', status: 400 },
+  { name: 'enroll', method: 'POST', path: '/api/depin/enroll', status: 400 }
+]
+
+// answers: [{ name, status, error }] (status null: no answer, which is
+// reported and is not a problem by itself). The problems, one line each
+export function siteProblems (answers) {
+  const problems = []
+  for (const a of answers) {
+    const probe = SITE_PROBES.find((p) => p.name === a.name)
+    if (!probe || a.status === null || a.status === undefined) continue
+    const wrong = a.status !== probe.status || (probe.error && a.error !== probe.error)
+    if (wrong) problems.push(`${a.name} answered HTTP ${a.status}${a.error ? ` (${a.error})` : ''}, not ${probe.status}`)
+  }
+  return problems
 }

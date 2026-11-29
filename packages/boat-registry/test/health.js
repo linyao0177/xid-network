@@ -2,7 +2,7 @@
 
 import { Interface } from 'ethers'
 import { REGISTRY } from '../index.js'
-import { assess, BATCH_SETTLED_TOPIC, countSettlements, gasRunway, missedBatches, SETTLE_SELECTORS } from '../lib/health.js'
+import { assess, BATCH_SETTLED_TOPIC, countSettlements, gasRunway, missedBatches, SETTLE_SELECTORS, SITE_PROBES, siteProblems } from '../lib/health.js'
 
 let passed = 0
 let failed = 0
@@ -95,6 +95,26 @@ check('the shortest runway is reported', shortR.metrics.shortestRunway.name === 
 const gone = assess(snap({ nodes: [node('a', 0.3), node('b', 0.01)] }), { now, runway: [{ name: 'b', gas: 0.01, perHour: 0.01, hoursLeft: 0 }] })
 check('a node already below the stop line is low-gas, not short of runway', codes(gone).includes('low-gas') && !codes(gone).includes('gas-runway'))
 check('a chain that did not give balances is no alert', assess(snap(), { now, runway: null }).ok && assess(snap(), { now }).metrics.shortestRunway === null)
+
+// the site's request calls
+const answers = (over = {}) => SITE_PROBES.map((p) => ({ name: p.name, status: p.status, error: p.error || 'device: its 64-hex-digit key', ...over[p.name] }))
+const working = assess(snap(), { now, site: answers() })
+check('request calls answering as they should are healthy', working.ok && working.metrics.siteProbes === '4/4', working.metrics.siteProbes)
+check('the four calls are the request lookup, faucet, sponsor and enroll', SITE_PROBES.map((p) => p.path).join(' ') === `/api/request/${'0'.repeat(32)} /api/faucet /api/sponsor /api/depin/enroll`)
+check('the probes only read: one GET, and POSTs sent with nothing in them', SITE_PROBES.filter((p) => p.method === 'GET').length === 1 && SITE_PROBES.filter((p) => p.method === 'POST').every((p) => p.status === 400))
+const noRid = assess(snap(), { now, site: answers({ request: { status: 500, error: 'server error' } }) })
+check('a request lookup answering 500 (a migration left out) is an alert', codes(noRid).includes('site-requests') && /request answered HTTP 500 \(server error\)/.test(noRid.alerts[0].text), noRid.alerts[0]?.text)
+check('a request lookup the Worker does not route is an alert', codes(assess(snap(), { now, site: answers({ request: { status: 404, error: 'no such call' } }) })).includes('site-requests'))
+check('a sponsor call answering 503 is an alert', codes(assess(snap(), { now, site: answers({ sponsor: { status: 503, error: 'the testnet is not set up here' } }) })).includes('site-requests'))
+check('a POST that took an empty body (202) is an alert', siteProblems(answers({ faucet: { status: 202, error: undefined } })).length === 1)
+const silent = assess(snap(), { now, site: answers({ enroll: { status: null, error: 'timeout' } }) })
+check('a call that did not answer is reported and is no alert', silent.ok && silent.metrics.siteProbes === '3/4', silent.metrics.siteProbes)
+check('not asking the site is no alert', assess(snap(), { now }).ok && assess(snap(), { now }).metrics.siteProbes === null)
+
+// the readings do not hide each other
+const all = assess(snap(), { now, missed: gap, runway: shortRw, site: answers({ request: { status: 500, error: 'server error' } }) })
+check('gas, site and batch problems at once are three alerts', codes(all).sort().join() === 'gas-runway,missed-batch,site-requests', codes(all).join())
+check('and each still has its metric', all.metrics.shortestRunway.name === 'tw' && all.metrics.siteProbes === '3/4' && all.metrics.missedBatches === gap.length)
 
 console.log(`\n${passed} passed, ${failed} failed`)
 process.exit(failed ? 1 : 0)

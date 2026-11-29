@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "build": "node build.mjs",
-    "deploy": "node build.mjs --release && wrangler deploy"
+    "check-schema": "node check-schema.mjs",
+    "deploy": "node check-schema.mjs && node build.mjs --release && wrangler deploy"
   },
   "devDependencies": {
     "marked": "12.0.2",

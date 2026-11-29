@@ -56,10 +56,10 @@ The site is a Cloudflare Worker named `xid-iot` serving `dist/` as static assets
 ```bash
 npx wrangler login       # once, as linyao01@gmail.com
 npx wrangler whoami      # check the account before deploying
-npm run deploy           # node build.mjs --release && wrangler deploy
+npm run deploy           # node check-schema.mjs && node build.mjs --release && wrangler deploy
 ```
 
-The first deploy to an account, and any deploy after `schema.sql` changed, needs the database and the secrets first: see below.
+The first deploy to an account, and any deploy after `schema.sql` changed, needs the database and the secrets first: see below. `npm run deploy` first checks, reading only, that the remote database has every table, column and index in `schema.sql`, and stops if it does not (`npm run check-schema` runs that check alone). The testnet health check also asks the site's request calls, with calls that change nothing, so a database the Worker does not match shows up within 15 minutes.
 
 Wrangler keeps the account it last used in `.wrangler/cache/wrangler-account.json`. After logging in to another account, delete `.wrangler/`, or the deploy goes to the old account and fails with an authentication error (code 10000).
 

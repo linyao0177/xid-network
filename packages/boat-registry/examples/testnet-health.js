@@ -4,12 +4,15 @@
 // usage: node examples/testnet-health.js [--api https://iot.xid.network]
 //        [--explorer https://explorer.testnet.arc.io] [--snapshot <file>]
 //
-// --snapshot reads a saved /api/network instead, and skips the explorer.
+// --snapshot reads a saved /api/network instead, and skips the explorer and
+// the site's request calls. Those are asked with calls that change nothing
+// (SITE_PROBES in lib/health.js).
 // Exit code: 0 healthy, 1 unhealthy, 2 the check itself could not run. An
-// explorer that does not answer is reported, and is not an alert by itself.
+// explorer or a site call that does not answer is reported, and is not an
+// alert by itself.
 
 import fs from 'fs'
-import { BATCH_SETTLED_TOPIC, assess, countSettlements, gasRunway, missedBatches } from '../lib/health.js'
+import { BATCH_SETTLED_TOPIC, SITE_PROBES, assess, countSettlements, gasRunway, missedBatches } from '../lib/health.js'
 
 const args = process.argv.slice(2)
 const opt = (name, fallback) => {
@@ -42,6 +45,25 @@ async function sentBy (operator, from, to) {
     params = new URLSearchParams({ filter: 'from', ...d.next_page_params })
   }
   return total
+}
+
+// how the site's request calls answer: { name, status, error }, status null
+// when there was no answer
+async function probeSite () {
+  return Promise.all(SITE_PROBES.map(async (p) => {
+    try {
+      const res = await fetch(API + p.path, {
+        method: p.method,
+        headers: { Accept: 'application/json', ...(p.method === 'POST' ? { 'Content-Type': 'application/json' } : {}) },
+        body: p.method === 'POST' ? '{}' : undefined,
+        signal: AbortSignal.timeout(30000)
+      })
+      const body = await res.json().catch(() => ({}))
+      return { name: p.name, status: res.status, error: body.error }
+    } catch (err) {
+      return { name: p.name, status: null, error: err.message }
+    }
+  }))
 }
 
 // (a public RPC limits its callers: HTTP 429 is "not yet", anything else fails)
@@ -106,7 +128,10 @@ try {
   let sent = null
   let missed = null
   let runway = null
+  let site = null
   if (!file) {
+    site = await probeSite()
+    for (const a of site.filter((a) => a.status === null)) console.log(`site ${a.name}: not checked (${a.error})`)
     try {
       missed = await chainGaps()
     } catch (err) {
@@ -125,12 +150,13 @@ try {
       console.log(`explorer: not checked (${err.message})`)
     }
   }
-  const r = assess(snap, { now, sent, missed, runway })
+  const r = assess(snap, { now, sent, missed, runway, site })
   console.log(`${r.ok ? 'healthy' : 'UNHEALTHY'} at ${new Date(now).toISOString()}`)
   console.log(`lowest node gas ${r.metrics.lowestGas ?? '?'} USDC, last settlement ${r.metrics.quietMin ?? '?'} min ago, snapshot ${r.metrics.snapshotAgeMin} min old`)
   if (sent) console.log(`last full hour: ${sent.count} settlement transactions, ${r.metrics.empty} settled nothing`)
   if (missed) console.log(`batches skipped in the window: ${missed.length}`)
   if (runway) console.log(`gas runway (spent over ${RUNWAY_HOURS} h): ${runway.map((x) => `${x.name} ${x.hoursLeft === null ? '? (funded)' : x.hoursLeft === Infinity ? 'not spending' : Math.round(x.hoursLeft) + ' h at ' + x.perHour.toFixed(4) + '/h'}`).join(', ')}`)
+  if (site) console.log(`site request calls answering as they should: ${r.metrics.siteProbes}`)
   for (const a of r.alerts) console.log(`- ${a.code}: ${a.text}`)
   process.exit(r.ok ? 0 : 1)
 } catch (err) {
