@@ -23,7 +23,8 @@ const API = opt('api', 'https://iot.xid.network')
 const EXPLORER = opt('explorer', 'https://explorer.testnet.arc.io')
 const MAX_PAGES = 10
 const LOG_CHUNK = 5000
-const RUNWAY_HOURS = 6 // the window a node's gas rate is measured over
+const RUNWAY_HOURS = 24 // a node's gas rate is measured over this long,
+const RUNWAY_STEP = 2 // reading its balance every so many hours
 
 async function getJson (url) {
   const res = await fetch(url, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(30000) })
@@ -93,20 +94,27 @@ function chain () {
     const past = await blockAt('0x' + Math.max(0, head.n - 3600).toString(16))
     const perSecond = (head.n - past.n) / Math.max(1, head.at - past.at)
     const back = (seconds) => Math.max(0, head.n - Math.ceil(seconds * perSecond))
-    return { url, registry, head, back }
+    return { url, registry, head, back, blockAt }
   })()
   return chainP
 }
 
-// each node's gas now and RUNWAY_HOURS ago, from the chain: how long it lasts
+// how long each node's gas lasts, from its balance over the last RUNWAY_HOURS
+// on the chain. (A block's own time counts: `back` is an estimate, further off
+// the further back it goes)
 async function chainRunway (nodes) {
-  const { url, head, back } = await chain()
+  const { url, head, back, blockAt } = await chain()
   const balances = async (block) => {
     const out = {}
     for (const n of nodes) out[n.operator.toLowerCase()] = Number(BigInt(await rpc(url, 'eth_getBalance', [n.operator, '0x' + block.toString(16)]))) / 1e18
     return out
   }
-  return gasRunway(nodes, await balances(back(RUNWAY_HOURS * 3600)), await balances(head.n), RUNWAY_HOURS)
+  const readings = []
+  for (let h = RUNWAY_HOURS; h >= 0; h -= RUNWAY_STEP) {
+    const block = h ? await blockAt('0x' + back(h * 3600).toString(16)) : head
+    readings.push({ at: block.at, gas: await balances(block.n) })
+  }
+  return gasRunway(nodes, readings)
 }
 
 // batches skipped, from the chain: the last six hours of settlements, counting
@@ -155,7 +163,10 @@ try {
   console.log(`lowest node gas ${r.metrics.lowestGas ?? '?'} USDC, last settlement ${r.metrics.quietMin ?? '?'} min ago, snapshot ${r.metrics.snapshotAgeMin} min old`)
   if (sent) console.log(`last full hour: ${sent.count} settlement transactions, ${r.metrics.empty} settled nothing`)
   if (missed) console.log(`batches skipped in the window: ${missed.length}`)
-  if (runway) console.log(`gas runway (spent over ${RUNWAY_HOURS} h): ${runway.map((x) => `${x.name} ${x.hoursLeft === null ? '? (funded)' : x.hoursLeft === Infinity ? 'not spending' : Math.round(x.hoursLeft) + ' h at ' + x.perHour.toFixed(4) + '/h'}`).join(', ')}`)
+  if (runway) {
+    const last = (x) => x.hoursLeft === null ? `? (only ${x.hours.toFixed(1)} h to go by)` : x.hoursLeft === Infinity ? 'not spending' : `${Math.round(x.hoursLeft)} h at ${x.perHour.toFixed(4)}/h`
+    console.log(`gas runway (from the last ${RUNWAY_HOURS} h): ${runway.map((x) => `${x.name} ${last(x)}`).join(', ')}`)
+  }
   if (site) console.log(`site request calls answering as they should: ${r.metrics.siteProbes}`)
   for (const a of r.alerts) console.log(`- ${a.code}: ${a.text}`)
   process.exit(r.ok ? 0 : 1)

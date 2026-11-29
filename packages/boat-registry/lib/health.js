@@ -15,7 +15,8 @@ export const HEALTH_LIMITS = {
   maxQuietMs: 75 * 60000, // the DePIN epoch settles every hour
   maxEmptyShare: 0.05, // of an hour's settlement transactions
   minEmpty: 5, // fewer than this in an hour is two nodes racing for a batch
-  minRunwayHours: 24 // a node's gas, at the rate it spends, lasts at least this
+  minRunwayHours: 24, // a node's gas, at the rate it spends, lasts at least this
+  minRateHours: 12 // of readings that a node's rate can be taken from
 }
 
 // when a unit last settled, in ms: from the snapshot, or for a hub that does
@@ -61,19 +62,32 @@ export function missedBatches (settled, fromBlock, toBlock) {
   return missed
 }
 
-// How long each node's gas lasts, at the rate it spent it over the last
-// `hours`: before and after are { [operator, lower case]: USDC }. A node whose
-// balance rose (it was funded in the window) or that is not in both has no
+// How long each node's gas lasts, at the rate it spent it. readings, oldest
+// first: [{ at (seconds), gas: { [operator, lower case]: USDC } }]. Which node
+// sends a batch is drawn per batch, so a rate over a few hours is mostly luck
+// (over 6 hours a testnet node's varied more than fivefold): read a day. A
+// step between two readings in which the balance rose (the node was funded)
+// is left out, time and all; what it spent in that step is not known. So is
+// one with a reading missing. With under minHours of steps left there is no
 // rate to go by (perHour null). hoursLeft counts down to minGas, where the
 // node stops settling; a node that spent nothing has Infinity.
-export function gasRunway (nodes, before, after, hours, minGas = HEALTH_LIMITS.minGas) {
+export function gasRunway (nodes, readings, { minGas = HEALTH_LIMITS.minGas, minHours = HEALTH_LIMITS.minRateHours } = {}) {
   return nodes.map((n) => {
     const key = (n.operator || '').toLowerCase()
-    const then = before[key]
-    const now = after[key]
-    if (then === undefined || now === undefined || !(hours > 0) || now > then) return { name: n.name, gas: now ?? null, perHour: null, hoursLeft: null }
-    const perHour = (then - now) / hours
-    return { name: n.name, gas: now, perHour, hoursLeft: perHour > 0 ? Math.max(0, now - minGas) / perHour : Infinity }
+    const gas = readings.length ? readings[readings.length - 1].gas[key] : undefined
+    let spent = 0
+    let seconds = 0
+    for (let i = 1; i < readings.length; i++) {
+      const then = readings[i - 1].gas[key]
+      const now = readings[i].gas[key]
+      if (then === undefined || now === undefined || now > then) continue
+      spent += then - now
+      seconds += readings[i].at - readings[i - 1].at
+    }
+    const hours = seconds / 3600
+    if (gas === undefined || !(hours > 0) || hours < minHours) return { name: n.name, gas: gas ?? null, perHour: null, hoursLeft: null, hours }
+    const perHour = spent / hours
+    return { name: n.name, gas, perHour, hoursLeft: perHour > 0 ? Math.max(0, gas - minGas) / perHour : Infinity, hours }
   })
 }
 
