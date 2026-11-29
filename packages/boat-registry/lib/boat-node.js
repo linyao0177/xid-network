@@ -42,7 +42,7 @@ export class BoatNode extends EventEmitter {
   constructor ({
     dht, bootstrap, seed, operator, registry, roles = null, stake = null, autoRegister = false,
     storage = './boat-node', network, maxJobs = 20, jobPollMs = 15000, listMs = 300000,
-    settleDelayMs = 5000, backupMs = 20000, rewardMs = 600000, autoWithdraw = true, statusFile = null,
+    settleDelayMs = 5000, backupMs = 20000, rewardMs = 600000, autoWithdraw = true, withdrawEveryMs = 86400000, statusFile = null,
     spotters = 2, spotEvery = 10, plugins = null, lie = null, drop = null, reads = null, readPrice = null, metricsPort = null, spare = null, watchers = 3,
     overloadMs = 2000, loadCheckMs = 60000, fromBlock = null, auditGraceSteps = 64
   }) {
@@ -72,6 +72,11 @@ export class BoatNode extends EventEmitter {
     this.backupMs = backupMs
     this.rewardMs = rewardMs
     this.autoWithdraw = autoWithdraw
+    // at most one withdrawal in this long: each costs gas (about a fifth of
+    // what a testnet node spent), and matured rewards are safe where they are
+    // (a slash takes only those not matured yet)
+    this.withdrawEveryMs = withdrawEveryMs
+    this.lastWithdrawAt = 0
     this.statusFile = statusFile
     this.spotters = spotters
     this.readsAddress = reads // BoatReads: the store sells reads at readPrice per block
@@ -895,8 +900,9 @@ export class BoatNode extends EventEmitter {
     if (this.seller) await this.seller.redeem().catch((err) => this.log('reads: ' + (err.shortMessage || err.message)))
     const [pending, matured] = await this.registry.rewards(this.operator.address)
     this.rewards = { pending, matured, withdrawn: this.withdrawn }
-    if (this.autoWithdraw && matured > 0n) {
+    if (this.autoWithdraw && matured > 0n && Date.now() - this.lastWithdrawAt >= this.withdrawEveryMs) {
       await this.tx(async () => (await this.registry.withdrawRewards()).wait())
+      this.lastWithdrawAt = Date.now()
       this.withdrawn += matured
       this.log(`withdrew ${matured} in rewards`)
     }
