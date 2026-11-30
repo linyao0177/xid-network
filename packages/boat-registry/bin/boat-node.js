@@ -12,7 +12,8 @@
 // node.json: { rpc, registry, roles: [..], stake, autoRegister, network,
 //   maxJobs (the node's capacity, on the registry), overloadMs (event-loop p99
 //   delay that lowers it, default 2000), bootstrap: ["host:port"], listMs,
-//   rewardMs, autoWithdraw,
+//   rewardMs, autoWithdraw, withdrawEveryMs (at most one withdrawal of rewards
+//   in this long, default a day: each costs gas),
 //   fromBlock (the registry's deploy block: where its events start; found by
 //   a search when left out; deployment.json's `block`). How jobs are assigned
 //   (spare workers, the plan's block) is the registry's, the same for every
@@ -144,6 +145,7 @@ const node = new BoatNode({
   listMs: config.listMs,
   rewardMs: config.rewardMs,
   autoWithdraw: config.autoWithdraw,
+  withdrawEveryMs: config.withdrawEveryMs,
   statusFile: file('status.json'),
   jobPollMs: config.jobPollMs,
   reads: config.reads,
